@@ -29,6 +29,13 @@ DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 REQUEST_TIMEOUT = 20
 MAX_RETRY = 3
 
+# token 由站点自己的认证域签发，且只能打自己站点的网关：
+# iss = https://<站点>/auth/realms/copilot。打错站点会被网关直接 401。
+SITE_ENDPOINTS = {
+    "www.workbuddy.ai": "https://www.workbuddy.ai",
+    "www.workbuddy.cn": "https://www.workbuddy.cn",
+}
+
 BEIJING_TZ = timezone(timedelta(hours=8))
 
 CODE_NO_NETWORK = -1
@@ -475,6 +482,33 @@ def parse_tokens(raw):
     return accounts
 
 
+def token_site(token):
+    """从 token 的 iss 里取签发站点（www.workbuddy.ai / .cn），取不到返回 None。
+
+    只解 base64url 的 payload 段，不校验签名 —— 这里只用于选域名，
+    真伪由服务端判定；解不出来就回落到 WB_ENDPOINT。
+    """
+    segs = token.split(".")
+    if len(segs) != 3:
+        return None
+    try:
+        pad = segs[1] + "=" * (-len(segs[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(pad.encode()).decode("utf-8"))
+        issuer = str(payload.get("iss") or "")
+    except Exception:
+        return None
+    for host in SITE_ENDPOINTS:
+        if issuer.startswith("https://" + host):
+            return host
+    return None
+
+
+def endpoint_for(token, fallback):
+    """按 token 的签发站点选域名；识别不出时用 fallback。"""
+    host = token_site(token)
+    return SITE_ENDPOINTS[host] if host else fallback
+
+
 def token_expiry(token):
     """从 token（JWT）的 payload 里取到期时间（北京时间）。取不到返回 None。
 
@@ -516,6 +550,9 @@ def run_account(label, token, endpoint):
     """
     expiry = token_expiry(token)
     log("    有效期%s" % (expiry_label(expiry).strip("（）") or "未知"))
+    # 每个 token 打自己签发站点的网关，避免「跨站点使用」被误判成认证失效
+    endpoint = endpoint_for(token, endpoint)
+    log("    接口站点：%s" % endpoint)
     headers = {
         "Accept": "application/json",
         "Authorization": "Bearer %s" % token,

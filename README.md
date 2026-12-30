@@ -200,7 +200,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIzIn0.ghi
 | `WB_ACCESS_TOKEN` | 是 | — | 访问令牌，**可放多条**（换行 / 逗号 / 分号分隔，可写 `名字:token`）。缺失则直接退出（exit 2） |
 | `FEISHU_WEBHOOK` | 建议* | — | 飞书自定义机器人地址。缺失则不推飞书 |
 | `WECOM_WEBHOOK` | 建议* | — | 企业微信群机器人地址。缺失则不推企业微信 |
-| `WB_ENDPOINT` | 否 | `https://copilot.tencent.com` | 接口地址 |
+| `WB_ENDPOINT` | 否 | `https://copilot.tencent.com` | 接口地址**兜底**；正常情况下脚本按 token 的 `iss` 自动选站点域名（`www.workbuddy.cn` / `www.workbuddy.ai`），多账号混站点也能各打各的 |
 | `WB_RESULT_FILE` | 否 | — | 写入 Markdown 汇总表，供 Actions 的 step summary 使用 |
 
 > *`FEISHU_WEBHOOK` 与 `WECOM_WEBHOOK` 至少填一条才会推送；两条都填则两个群都收。
@@ -212,7 +212,7 @@ eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIzIn0.ghi
 | `WORKBUDDY_AUTH_FILE` | 覆盖凭据文件路径。用于非默认安装或凭据位置变动 |
 | `WORKBUDDY_EXE` | 覆盖客户端可执行文件路径。自动探测失败时使用 |
 
-凭据文件按 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` 探测；客户端按 `WORKBUDDY_EXE` → `%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe` → 常见盘根目录 → 注册表 `DisplayIcon` 的顺序探测。
+凭据文件按 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` 探测；客户端按 `WORKBUDDY_EXE` → 安装目录下 `versions\<版本>\WorkBuddy-app.exe`（高版本优先）→ 根目录 `WorkBuddy-app.exe` / `WorkBuddy.exe` → 常见盘根目录 → 注册表 `DisplayIcon` 的顺序枚举，并逐个做 probe 校验，自动跳过不能作为 Node 运行时使用的启动器壳。
 
 ## 行为矩阵
 
@@ -282,6 +282,21 @@ wps/                          WPS 金山文档版（脚本 + 说明，见 wps/RE
 
 ## 常见问题
 
+**认证被拒（HTTP 401）但 token 是刚导出的** — 最常见的原因是**导错了站点**。客户端按站点各存一份登录态：
+`workbuddy-desktop.info` 对应 `www.workbuddy.cn`，`workbuddy-desktop-ai.info` 对应 `www.workbuddy.ai`。
+token 由该站点的认证域签发（`iss = https://<站点>/auth/realms/copilot`），只能打自己站点的网关，
+跨站点使用会被网关直接回 401（返回的是网关的 HTML 401 页，不是业务 JSON）。
+
+新版 `refresh_token.py` 会：
+
+1. 自动挑**最近刷新**的那份登录态（即当前在用的账号），并在 stderr 打一行「凭据文件：… （站点 …）」；
+2. 用这份 token 真打一次签到状态接口做**预检**，失效时当场报错并提示，不必等云端跑完才发现；
+3. `wb_auto.py` 按 token 的 `iss` 自动选域名，日志里会打「接口站点：…」。
+
+要指定某一份登录态，用 `WORKBUDDY_AUTH_FILE` 指向具体文件（例：
+`YourLocalAppData\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop-ai.info`）。
+另外注意 `~/.workbuddy/auth/` 下也可能有一份，多份并存时以 `lastRefreshTime` 最新者为准。
+
 **令牌过期** — token 由客户端签发，有效期约 30 天（本仓库验证的账号 `expiresIn` 是 2592000，
 别的版本/账号可能是 2419200 即 28 天）；准确时间以 token 自带的 `exp` 为准 —— 脚本会解析它，
 日志里打印「有效期至 …」，多账号卡片里账号名后面也会带 `（至 11-28）`。出现「认证被拒」时，
@@ -323,6 +338,9 @@ exe 同理：`refresh_token.exe --gh-repo OWNER/REPO`）。
 **偶发 302** — 高频轮询旅行状态时网关会短暂跳转，请求层已对 3xx 退避重试。按日频执行不会触发。
 
 **非默认安装路径** — 用 `WORKBUDDY_EXE` 指定客户端，用 `WORKBUDDY_AUTH_FILE` 指定凭据文件。
+
+**解密助手返回无效结果** — 客户端新版本把根目录的 `WorkBuddy.exe` 改成了启动器，运行 `-e` 只会打印 `activation-log` 并拉起子进程，不执行解密 JS；真正的 Electron 主程序在 `versions\<版本>\WorkBuddy-app.exe`。新版 `refresh_token.py` 已自动探测并校验该路径；若仍报错，手动指定：
+`WORKBUDDY_EXE="%LOCALAPPDATA%\Programs\WorkBuddy\versions\<版本>\WorkBuddy-app.exe"`（PowerShell 用 `$env:LOCALAPPDATA`）。用 `refresh_token.exe` 时需重新打包才能带上此修复。
 
 ## 已知限制
 

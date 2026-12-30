@@ -51,6 +51,8 @@ jobs:
           WB_ACCESS_TOKEN: ${{ secrets.WB_ACCESS_TOKEN }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          # 仅在 token 的 iss 里识别不出站点时才使用；正常情况下脚本按
+          # token 签发站点（www.workbuddy.cn / www.workbuddy.ai）自动选域名。
           WB_ENDPOINT: https://copilot.tencent.com
           WB_RESULT_FILE: ${{ runner.temp }}/wb_result.json
         run: |

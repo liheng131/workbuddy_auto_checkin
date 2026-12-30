@@ -22,8 +22,11 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 AUTH_TIMEOUT = 30.0
 INPUT_LIMIT = 65536
@@ -139,52 +142,173 @@ process.stdin.on('end', () => {
 """
 
 
+# 客户端会为不同站点各存一份登录态：workbuddy-desktop.info 对应 .cn，
+# workbuddy-desktop-ai.info 对应 .ai。两者的 token 不能混用，站点域名也不同。
+AUTH_FILES = ("workbuddy-desktop.info", "workbuddy-desktop-ai.info")
+
+
 def find_auth_file():
-    """按平台探测凭据文件；WORKBUDDY_AUTH_FILE 可覆盖。"""
+    """按平台探测凭据文件；WORKBUDDY_AUTH_FILE 可覆盖。
+
+    多个站点登录态并存时，返回**最近刷新**的那一份（即当前活跃账号）。
+    """
     override = os.environ.get("WORKBUDDY_AUTH_FILE")
     if override:
         return override if os.path.exists(override) else None
     home = os.path.expanduser("~")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-    candidates = [
-        os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info"),
-        os.path.join(local, "workbuddy-desktop.info"),
-        os.path.join(home, "Library", "Application Support", "workbuddy-desktop.info"),
-        os.path.join(home, ".config", "workbuddy-desktop.info"),
-        os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),
+    dirs = [
+        os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth"),
+        os.path.join(home, "Library", "Application Support"),
+        os.path.join(home, ".config"),
+        os.path.join(home, ".workbuddy", "auth"),
     ]
-    for c in candidates:
-        if os.path.exists(c):
-            return c
+    found = []
+    for d in dirs:
+        for name in AUTH_FILES:
+            p = os.path.join(d, name)
+            if os.path.exists(p):
+                found.append(p)
+    if not found:
+        legacy = os.path.join(local, "workbuddy-desktop.info")
+        return legacy if os.path.exists(legacy) else None
+    # 最近刷新的那份才是当前在用的登录态
+    return max(found, key=lambda p: _last_refresh_millis(p))
+
+
+def _last_refresh_millis(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            value = json.load(f).get("auth", {}).get("lastRefreshTime")
+        return int(value or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def site_endpoint(auth):
+    """登录态所在站点决定 API 域名；token 与站点不匹配会直接被网关 401。"""
+    domain = str((auth or {}).get("domain") or "").lower()
+    if "workbuddy.ai" in domain:
+        return "https://www.workbuddy.ai"
+    if "workbuddy.cn" in domain:
+        return "https://www.workbuddy.cn"
     return None
 
 
-def find_runtime():
-    """定位 WorkBuddy 可执行文件：环境变量 → 常见安装目录 → 注册表。"""
-    override = os.environ.get("WORKBUDDY_EXE")
-    if override:
-        if os.path.isfile(override):
-            return os.path.abspath(override)
-        raise SystemExit("WORKBUDDY_EXE 指向的文件不存在")
+def site_label(auth):
+    host = site_endpoint(auth) or ""
+    return host.replace("https://", "") or "未知站点"
+
+
+def verify_token(token, auth):
+    """拿 token 真去打一次签到状态接口，确认这份登录态还能用。
+
+    返回 (状态, 说明)：状态为 "ok" / "auth" / "unknown"。
+    网关对失效 token 直接回 401，因此这一步能提前发现「导错了站点」或「会话已过期」，
+    而不是等到云端跑完才看到认证被拒。
+    """
+    endpoint = site_endpoint(auth)
+    if not endpoint:
+        return "unknown", "未知站点，跳过校验"
+    req = urllib.request.Request(
+        endpoint + "/v2/billing/meter/checkin-activity-status",
+        data=b"{}", method="POST",
+        headers={"Accept": "application/json", "Content-Type": "application/json",
+                 "User-Agent": "WorkBuddy", "Authorization": "Bearer %s" % token},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15,
+                                    context=ssl.create_default_context()) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+        return "ok", "接口可用（HTTP %s）" % resp.status
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return "auth", "网关返回 HTTP %s：这份登录态已失效" % e.code
+        return "unknown", "接口返回 HTTP %s，未做判断" % e.code
+    except Exception as e:
+        return "unknown", "校验请求失败（%s），未做判断" % type(e).__name__
+
+
+def _version_key(version):
+    """把 '5.13.2' 这样的版本号转成可比较的键，数字段按数值排。"""
+    return tuple((0, int(p)) if p.isdigit() else (1, p)
+                 for p in re.split(r"[.\-]", version))
+
+
+def _runtime_candidates():
+    """枚举可能的 Electron 主程序：版本化目录优先，启动器壳排最后。"""
     home = os.path.expanduser("~")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-    candidates = [os.path.join(local, "Programs", "WorkBuddy", "WorkBuddy.exe")]
+    roots = [
+        os.path.join(local, "Programs", "WorkBuddy"),
+        os.path.join(local, "Programs", "WorkBuddyAI"),
+    ]
     for name in ("ProgramFiles", "ProgramFiles(x86)"):
         if os.environ.get(name):
-            candidates.append(os.path.join(os.environ[name], "WorkBuddy", "WorkBuddy.exe"))
-    for path in candidates:
-        if os.path.isfile(path):
-            return os.path.abspath(path)
-    if sys.platform == "win32":
-        found = _registry_runtime()
-        if found:
-            return found
+            roots.append(os.path.join(os.environ[name], "WorkBuddy"))
+            roots.append(os.path.join(os.environ[name], "WorkBuddyAI"))
     # 兜底：常见非默认安装位置（含本机实测的 D:\WorkBuddy）
     for root in ("C:/", "D:/", "E:/"):
-        p = os.path.join(root, "WorkBuddy", "WorkBuddy.exe")
-        if os.path.isfile(p):
-            return os.path.abspath(p)
-    raise SystemExit("未找到 WorkBuddy 客户端，请设置 WORKBUDDY_EXE 环境变量")
+        roots.append(os.path.join(root, "WorkBuddy"))
+        roots.append(os.path.join(root, "WorkBuddyAI"))
+
+    seen = set()
+    ordered = []
+
+    def add(path):
+        if not path:
+            return
+        path = os.path.abspath(path)
+        if path not in seen and os.path.isfile(path):
+            seen.add(path)
+            ordered.append(path)
+
+    # 新版本客户端采用 versions/<version>/WorkBuddy-app.exe 布局；
+    # 根目录的 WorkBuddy.exe 只是几 MB 的启动器，不支持 ELECTRON_RUN_AS_NODE
+    for root in roots:
+        versions = os.path.join(root, "versions")
+        if not os.path.isdir(versions):
+            continue
+        found = []
+        for entry in os.listdir(versions):
+            for exe_name in ("WorkBuddy-app.exe", "WorkBuddyAI-app.exe"):
+                p = os.path.join(versions, entry, exe_name)
+                if os.path.isfile(p):
+                    found.append((entry, p))
+                    break
+        found.sort(key=lambda item: _version_key(item[0]), reverse=True)
+        for _, p in found:
+            add(p)
+    for root in roots:
+        for exe_name in ("WorkBuddy-app.exe", "WorkBuddyAI-app.exe", "WorkBuddy.exe"):
+            add(os.path.join(root, exe_name))
+    if sys.platform == "win32":
+        add(_registry_runtime())
+    return ordered
+
+
+def find_runtime():
+    """定位真正可解密的 Electron 主程序：环境变量 → 版本化目录 → 校验。"""
+    override = os.environ.get("WORKBUDDY_EXE")
+    if override:
+        if not os.path.isfile(override):
+            raise SystemExit("WORKBUDDY_EXE 指向的文件不存在")
+        return os.path.abspath(override)
+
+    candidates = _runtime_candidates()
+    if not candidates:
+        raise SystemExit("未找到 WorkBuddy 客户端，请设置 WORKBUDDY_EXE 环境变量")
+    # 逐个做 probe，跳过启动器壳等不能作为 Node 运行时使用的伪可执行文件
+    failures = []
+    for exe in candidates:
+        try:
+            run_helper(exe, {"operation": "probe"})
+            return exe
+        except SystemExit as e:
+            failures.append("%s: %s" % (os.path.basename(exe), e))
+    raise SystemExit("未找到可用的 WorkBuddy 解密运行时，请设置 WORKBUDDY_EXE 指向 "
+                     "versions 目录下的 WorkBuddy-app.exe（探测结果：%s）"
+                     % "；".join(failures[:3]))
 
 
 def _registry_runtime():
@@ -274,8 +398,15 @@ def main():
     if not token:
         raise SystemExit("凭据文件缺少 accessToken，请先在 WorkBuddy 登录")
 
+    auth = session.get("auth", {})
+    site = site_endpoint(auth)
+    sys.stderr.write("凭据文件：%s（站点 %s）\n" % (os.path.basename(auth_file), site_label(auth)))
+    if not site:
+        sys.stderr.write("[提醒] 未识别的站点，脚本将不附加站点域名；"
+                         "云端默认打到 copilot.tencent.com\n")
+
     if isinstance(token, str):
-        print(token)
+        pass
     else:
         exe = find_runtime()
         sys.stderr.write("凭据为加密信封，正在通过本机客户端解密…\n")
@@ -283,6 +414,16 @@ def main():
 
     if not (isinstance(token, str) and TOKEN_RE.fullmatch(token)):
         raise SystemExit("token 格式异常")
+
+    # 导出前先验一次：网关对失效 token 直接 401，能提前拦住「导错站点」和「过期」。
+    state, detail = verify_token(token, auth)
+    sys.stderr.write("登录态校验：%s\n" % detail)
+    if state == "auth":
+        raise SystemExit(
+            "这份登录态已不可用（%s）。请确认客户端当前登录的就是要签到的账号：\n"
+            "  - 多站点（.cn / .ai）并存时，脚本只取最近刷新的那份登录态；\n"
+            "  - 可用 WORKBUDDY_AUTH_FILE 指定具体凭据文件；\n"
+            "  - 需要时先在客户端重新登录再重跑本脚本。" % detail)
 
     # 有 gh 且指定了仓库 → 自动写入；否则统一走「指引 + 起止标记 + token」，
     # 保证无论是终端跑 .py 还是双击 exe，输出结构一致、都能照着做
@@ -310,7 +451,11 @@ def main():
         print("  2) GitHub Actions 版：你仓库的 Settings → Secrets and variables → Actions，"
              "新建 WB_ACCESS_TOKEN 并粘贴")
         print("     WPS 金山文档版：「签到自动化」表的 B1 单元格粘贴")
-    print("\n----- 以下为 token -----")
+    print("")
+    if site:
+        print("[站点] %s —— 云端会依据 token 的签发站点自动选域名，无需手工配置。" % site)
+    print("")
+    print("----- 以下为 token -----")
     print(token)
     print("----- 以上为 token -----")
     print("\n[安全提醒] token 等同登录态，请勿粘贴到聊天、日志或任何第三方站点。", file=sys.stderr)
